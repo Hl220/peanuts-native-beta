@@ -1,0 +1,94 @@
+# Builds the Peanuts Native APK from the dev branch with a different application ID (default: beta.nxnative.android.peanuts).
+# Put this file at .github/workflows/build-beta-apk.yml and run it from the Actions tab (Run workflow).
+# The APK is a normal (debuggable, debug-signed) -PnxApp=peanuts build with the real on-device packer, so it installs beside the official app.
+name: build-beta-apk
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_id:
+        description: Application ID of the APK
+        default: beta.nxnative.android.peanuts
+        required: true
+      label:
+        description: App name on the launcher
+        default: Peanuts Native Beta
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: 28.2.13676358   # app/build.gradle ndkVersion
+  CMAKE_VERSION: 3.22.1        # app/build.gradle externalNativeBuild cmake version
+  W: /home/runner/pn-work      # work dir of the on-device packer stage (outside the repo)
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, the same pin the repo's own workflows use
+        with:
+          ref: dev
+          persist-credentials: false
+
+      - name: Check the package id
+        run: |
+          echo '${{ inputs.package_id }}' | grep -Eq '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$' || { echo "::error::not a valid application ID"; exit 1; }
+
+      # Package id: app/build.gradle builds it as "dev.nxnative.android.<nxApp>"; the game-process finder of the pack worker matches that prefix in /proc/*/cmdline
+      - name: Set the application ID
+        run: |
+          sed -i 's|applicationId nxApp ? "dev\.nxnative\.android\.\$nxAppId"|applicationId nxApp ? "${{ inputs.package_id }}"|' app/build.gradle
+          sed -i 's|strstr(cmd, "dev\.nxnative\.android")|strstr(cmd, "${{ inputs.package_id }}")|' engine/peanuts/pack_worker/pack_worker.c
+          grep -n 'applicationId nxApp' app/build.gradle | grep -F '"${{ inputs.package_id }}"' || { echo "::error::build.gradle patch did not apply"; exit 1; }
+          grep -n 'strstr(cmd' engine/peanuts/pack_worker/pack_worker.c | grep -F '"${{ inputs.package_id }}"' || { echo "::error::pack_worker.c patch did not apply"; exit 1; }
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0, as the repo's workflows
+        with:
+          python-version: '3.14'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'   # the shader translator is NativeAOT, .NET 10
+
+      - name: Tools (zsh and ninja for the stage scripts) and the NDK and CMake
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zsh ninja-build
+          SDKM="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      # CPython for Android, Capstone, lz4, the translator, SPIRV-Tools and the small C libraries: the slow part, so it is cached by what it is built from
+      - name: Cache the on-device packer stage
+        id: stage
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/pn-work/stage
+          key: pn-stage-${{ runner.os }}-${{ hashFiles('packer/**', 'third_party/ooz/**', 'third_party/zstd-zbic/**', 'third_party/ryujinx/**', 'engine/peanuts/pack_worker/**', 'scripts/ondevice-stage.sh') }}
+
+      - name: Build the on-device packer stage
+        if: steps.stage.outputs.cache-hit != 'true'
+        run: zsh scripts/ondevice-stage.sh "$W" all
+
+      - name: Build the APK
+        working-directory: app
+        run: ./gradlew -PnxApp=peanuts -PnxPackStage="$W/stage" -PnxVersion="$(cat ../VERSION)" -PnxLabel="${{ inputs.label }}" apk
+
+      - name: Check the package id in the APK
+        run: |
+          APK=$(ls app/out/*.apk | head -1)
+          "$(ls -d "$ANDROID_SDK_ROOT"/build-tools/*/aapt2 | sort -V | tail -1)" dump badging "$APK" | grep -m1 "^package:"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-native-${{ inputs.package_id }}
+          path: app/out/*.apk
+          if-no-files-found: error
